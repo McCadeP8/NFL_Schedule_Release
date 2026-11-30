@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -183,8 +184,10 @@ def _weekly_roster_rows_for_league(
     players: pd.DataFrame,
     schools: pd.DataFrame,
     weeks: Iterable[int],
+    player_lookup: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    player_lookup = players.set_index("player_id").to_dict("index")
+    if player_lookup is None:
+        player_lookup = players.set_index("player_id").to_dict("index")
     try:
         roster_lookup = _roster_lookup(league_id, conference, schools)
     except requests.HTTPError as exc:
@@ -295,26 +298,38 @@ def get_weekly_starters(
 
     rows = []
     total_leagues = len(targets)
-    for league_number, (year, conference, league_id) in enumerate(targets, start=1):
-        if progress_callback is not None:
-            progress_callback("loading", league_number, total_leagues, conference, 0)
+    player_lookup = players.set_index("player_id").to_dict("index")
+
+    def load_league(target: tuple[int, str, str]) -> list[dict[str, Any]]:
+        year, conference, league_id = target
         print(
             f"Fetching {year} {conference} from Sleeper league {league_id} "
             f"for weeks {min(weeks)}-{max(weeks)}..."
         )
-        league_rows = _weekly_roster_rows_for_league(
+        return _weekly_roster_rows_for_league(
             league_id=str(league_id),
             year=year,
             conference=conference,
             players=players,
             schools=schools,
             weeks=weeks,
+            player_lookup=player_lookup,
         )
-        rows.extend(league_rows)
-        if progress_callback is not None:
-            progress_callback(
-                "loaded", league_number, total_leagues, conference, len(league_rows)
-            )
+
+    # Sleeper calls are I/O bound, so fetch leagues concurrently. Progress callbacks
+    # stay on the calling thread because Streamlit elements cannot be updated from
+    # worker threads.
+    if progress_callback is not None and targets:
+        progress_callback("loading", 1, total_leagues, targets[0][1], 0)
+    with ThreadPoolExecutor(max_workers=min(8, max(1, total_leagues))) as pool:
+        for league_number, ((_, conference, _), league_rows) in enumerate(
+            zip(targets, pool.map(load_league, targets)), start=1
+        ):
+            rows.extend(league_rows)
+            if progress_callback is not None:
+                progress_callback(
+                    "loaded", league_number, total_leagues, conference, len(league_rows)
+                )
 
     return pd.DataFrame(rows, columns=STARTER_COLUMNS).sort_values(
         ["Year", "Conference", "Week", "Team", "Position", "Player"],
@@ -696,6 +711,17 @@ def latest_completed_week(season: int, today: date | None = None) -> int:
     return max(0, min(17, completed))
 
 
+def published_weeks(year: int) -> set[int]:
+    """Weeks already in weekly_starters.csv with real (non-zero) team scores."""
+    output_path = EXPORT_DIRECTORY / "weekly_starters.csv"
+    if not output_path.exists():
+        return set()
+    existing = pd.read_csv(output_path, usecols=["Year", "Week", "TeamPoints"])
+    existing = existing.apply(pd.to_numeric, errors="coerce")
+    totals = existing.loc[existing["Year"].eq(int(year))].groupby("Week")["TeamPoints"].sum()
+    return {int(week) for week, total in totals.items() if total > 0}
+
+
 def validate_completed_week_rows(rows: pd.DataFrame, year: int, weeks: Iterable[int]) -> None:
     """Never publish a partial or all-zero weekly refresh."""
     expected_conferences = set(LEAGUE_IDS_BY_YEAR[year])
@@ -719,18 +745,30 @@ def run_export(
     weeks: Iterable[int] | None = None,
     merge: bool = False,
     completed_weeks: bool = False,
+    stale_weeks: bool = False,
 ) -> None:
     """Write an NCFL export CSV beside data.py; defaults to player images."""
     if export == "starters":
         if completed_weeks:
-            if not years or len(set(years)) != 1:
+            if not years:
+                today = datetime.now(ZoneInfo("America/Denver")).date()
+                years = [today.year if today.month >= 3 else today.year - 1]
+            if len(set(years)) != 1:
                 raise ValueError("--completed-weeks requires exactly one --year")
             season = int(next(iter(years)))
             through_week = latest_completed_week(season)
             if through_week == 0:
                 print(f"No completed {season} fantasy weeks to refresh yet.")
                 return
-            weeks = range(1, through_week + 1)
+            weeks = list(range(1, through_week + 1))
+            if stale_weeks:
+                # Only fetch weeks that were never published, plus the latest
+                # completed week so stat corrections are picked up.
+                already = published_weeks(season)
+                weeks = sorted(
+                    {week for week in weeks if week not in already} | {through_week}
+                )
+            print(f"Refreshing {season} weeks: {', '.join(map(str, weeks))}")
         starters = get_weekly_starters(
             years=years,
             conferences=conferences,
@@ -803,7 +841,14 @@ if __name__ == "__main__":
         action="store_true",
         help="Refresh all finished weeks through Tuesday morning, validating all 144 teams.",
     )
+    parser.add_argument(
+        "--stale-weeks",
+        action="store_true",
+        help="With --completed-weeks, only refresh unpublished weeks plus the latest completed week.",
+    )
     args = parser.parse_args()
+    if args.stale_weeks:
+        args.completed_weeks = True
     run_export(
         args.export,
         years=args.years,
@@ -811,4 +856,5 @@ if __name__ == "__main__":
         weeks=args.weeks,
         merge=args.merge,
         completed_weeks=args.completed_weeks,
+        stale_weeks=args.stale_weeks,
     )

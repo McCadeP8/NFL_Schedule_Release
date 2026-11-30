@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 import re
@@ -89,8 +90,12 @@ SHEET_ID = "1qjPpIEGmhV8aF3CZ8hi-ijQlIP-_z6QYJzSArjJV9d8"
 SCHOOLS_SHEET_ID = "19bH4vYzaV7pbuQ2bcdz3HAaOWGb-BBJhQ9EgBp7YvoY"
 
 
+_HTTP = requests.Session()
+_HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=32))
+
+
 def _get_json(endpoint: str) -> Any:
-    response = requests.get(f"{SLEEPER_API_BASE_URL}{endpoint}", timeout=30)
+    response = _HTTP.get(f"{SLEEPER_API_BASE_URL}{endpoint}", timeout=30)
     response.raise_for_status()
     return response.json()
 
@@ -155,13 +160,23 @@ def get_future_draft_picks(
 ) -> pd.DataFrame:
     rows = []
 
-    for conference, league_id in LEAGUES.items():
+    def fetch_league(league_id: str) -> Optional[tuple[Any, Any, Any]]:
         try:
-            league = _get_json(f"/league/{league_id}")
-            rosters = get_rosters(league_id)
-            traded_picks = _get_json(f"/league/{league_id}/traded_picks") or []
+            return (
+                _get_json(f"/league/{league_id}"),
+                get_rosters(league_id),
+                _get_json(f"/league/{league_id}/traded_picks") or [],
+            )
         except requests.RequestException:
+            return None
+
+    with ThreadPoolExecutor(max_workers=len(LEAGUES)) as pool:
+        league_payloads = list(pool.map(fetch_league, LEAGUES.values()))
+
+    for (conference, league_id), payload in zip(LEAGUES.items(), league_payloads):
+        if payload is None:
             continue
+        league, rosters, traded_picks = payload
 
         league_season = int(league.get("season") or 0)
         settings = league.get("settings") or {}
@@ -259,7 +274,7 @@ def get_roster(
 
 def _read_csv_url(url: str) -> pd.DataFrame:
     headers = {"User-Agent": "Mozilla/5.0"}
-    response = requests.get(url, headers=headers, timeout=30)
+    response = _HTTP.get(url, headers=headers, timeout=30)
     response.raise_for_status()
     if not response.text.strip():
         raise EmptyDataError("No columns to parse from file")
@@ -408,25 +423,36 @@ def _derive_schedule_conference_flags(schedule: pd.DataFrame, schools: pd.DataFr
     return schedule
 
 
+def _school_match_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+
+_SCHOOL_ALIAS_LOOKUP = {
+    _school_match_text(str(key)): normalized for key, normalized in SCHOOL_ALIASES.items()
+}
+
+
+@lru_cache(maxsize=None)
+def _normalize_school_text(value: str) -> str:
+    text = unicodedata.normalize("NFKC", value)
+    text = text.replace("\u00a0", " ").replace("\u200b", "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return _SCHOOL_ALIAS_LOOKUP.get(_school_match_text(text), text)
+
+
 def _normalize_school(value: object) -> object:
     if pd.isna(value):
         return value
-    text = unicodedata.normalize("NFKC", str(value))
-    text = text.replace("\u00a0", " ").replace("\u200b", "").strip()
-    text = re.sub(r"\s+", " ", text)
-    match_text = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
-    aliases = {
-        re.sub(r"[^a-z0-9]+", " ", str(key).casefold()).strip(): normalized
-        for key, normalized in SCHOOL_ALIASES.items()
-    }
-    return aliases.get(match_text, text)
+    return _normalize_school_text(str(value))
 
 
 def _normalize_school_names(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     for column in ("School", "Team", "TeamA", "TeamB"):
         if column in df.columns:
-            df[column] = df[column].map(_normalize_school)
+            # Normalize each distinct name once instead of once per row.
+            mapping = {value: _normalize_school(value) for value in df[column].dropna().unique()}
+            df[column] = df[column].map(mapping).where(df[column].notna(), df[column])
     return df
 
 
@@ -499,20 +525,50 @@ def get_data() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, 
     bowls_url = "https://docs.google.com/spreadsheets/d/19bH4vYzaV7pbuQ2bcdz3HAaOWGb-BBJhQ9EgBp7YvoY/export?format=csv&gid=445477995"
     player_pictures_url = "https://docs.google.com/spreadsheets/d/19bH4vYzaV7pbuQ2bcdz3HAaOWGb-BBJhQ9EgBp7YvoY/export?format=csv&gid=1477564005"
 
-    schools = _read_csv_url(schools_url)
-    if not _has_columns(schools, ["School", "TeamID"]):
-        schools = _read_google_sheet(SCHOOLS_SHEET_ID, 0)
     local_schedule = _optional_schedule()
     schedule_fallback = local_schedule if local_schedule is not None else _empty_schedule()
-    schedule = _safe_read_csv_url(schedule_url, schedule_fallback)
-    scores = _safe_read_csv_url(scores_url, _empty_scores())
-    rankings = _safe_read_csv_url(rankings_url, _empty_rankings())
-    drafts = _safe_read_csv_url(drafts_url, _empty_drafts())
-    bowls = _safe_read_csv_url(bowls_url, _empty_bowls())
-    player_pictures = _safe_read_csv_url(player_pictures_url, _empty_player_pictures())
-    npl_schedule = _optional_npl_schedule()
     starters_path = Path(__file__).with_name("weekly_starters.csv")
-    starters = _normalize_sheet(pd.read_csv(starters_path)) if starters_path.exists() else _empty_starters()
+
+    def read_conferences() -> Any:
+        try:
+            return _read_csv_url(conferences_url)
+        except requests.RequestException as exc:
+            return exc
+
+    def read_starters() -> pd.DataFrame:
+        if not starters_path.exists():
+            return _empty_starters()
+        return _normalize_sheet(pd.read_csv(starters_path, low_memory=False))
+
+    # Every source is independent, so download them concurrently instead of
+    # waiting on each Google Sheets request in turn.
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        schools_job = pool.submit(_read_csv_url, schools_url)
+        conferences_job = pool.submit(read_conferences)
+        schedule_job = pool.submit(_safe_read_csv_url, schedule_url, schedule_fallback)
+        scores_job = pool.submit(_safe_read_csv_url, scores_url, _empty_scores())
+        rankings_job = pool.submit(_safe_read_csv_url, rankings_url, _empty_rankings())
+        drafts_job = pool.submit(_safe_read_csv_url, drafts_url, _empty_drafts())
+        bowls_job = pool.submit(_safe_read_csv_url, bowls_url, _empty_bowls())
+        pictures_job = pool.submit(
+            _safe_read_csv_url, player_pictures_url, _empty_player_pictures()
+        )
+        npl_job = pool.submit(_optional_npl_schedule)
+        starters_job = pool.submit(read_starters)
+
+    schools = schools_job.result()
+    schedule = schedule_job.result()
+    scores = scores_job.result()
+    rankings = rankings_job.result()
+    drafts = drafts_job.result()
+    bowls = bowls_job.result()
+    player_pictures = pictures_job.result()
+    npl_schedule = npl_job.result()
+    starters = starters_job.result()
+    conferences_result = conferences_job.result()
+
+    if not _has_columns(schools, ["School", "TeamID"]):
+        schools = _read_google_sheet(SCHOOLS_SHEET_ID, 0)
     if rankings.empty:
         rankings = _safe_read_google_sheet(SCHOOLS_SHEET_ID, 1261881922, _empty_rankings())
     if drafts.empty:
@@ -535,7 +591,9 @@ def get_data() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, 
     starters = _ensure_columns(starters, ["Team", "Position", "Player", "RosterSpot", "Week", "Year", "Conference", "Points", "TeamPoints"])
 
     try:
-        conferences = _read_csv_url(conferences_url)
+        if isinstance(conferences_result, Exception):
+            raise conferences_result
+        conferences = conferences_result
         if "Conference" not in conferences.columns:
             conferences = _fallback_conferences(schools)
     except requests.RequestException:
@@ -664,14 +722,11 @@ def load_all_rosters(schools: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     players = get_players()
     if schools is None:
         schools, *_ = get_data()
-    league_rosters = []
-
-    for league_name, league_id in LEAGUES.items():
-        league_rosters.append(
-            get_roster(
-                league_id=league_id,
-                players=players,
-                league_name=league_name,
+    with ThreadPoolExecutor(max_workers=len(LEAGUES)) as pool:
+        league_rosters = list(
+            pool.map(
+                lambda item: get_roster(league_id=item[1], players=players, league_name=item[0]),
+                LEAGUES.items(),
             )
         )
 

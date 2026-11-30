@@ -1,5 +1,5 @@
 pandas
 requests
-streamlit
+streamlit>=1.50
 altair
 tzdata

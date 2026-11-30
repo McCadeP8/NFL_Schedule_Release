@@ -5,7 +5,7 @@ import hashlib
 import re
 import unicodedata
 from datetime import date, datetime, timedelta
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -65,7 +65,9 @@ SCHEDULE_STATUS_COLORS = {
     "tie": "#4a5a78",
     "pending": "#8a96b0",
 }
-CACHE_TTL_SECONDS = 60 * 60 * 24
+# Published scores invalidate immediately (the cache key includes the CSV's
+# modified time); this TTL only governs Google Sheets and Sleeper roster data.
+CACHE_TTL_SECONDS = 60 * 60 * 2
 LIVE_WEEK_CACHE_KEY = "live_weekly_starters"
 DATA_CACHE_VERSION = "week-two-published-scores-v1"
 STANDINGS_CACHE_VERSION = "npl-resilient-team-lookup-v1"
@@ -110,15 +112,34 @@ NPL_DIVISION_ABBREVIATIONS = {
 }
 
 
-def clean_text(value: object, fallback: str = "") -> str:
-    if pd.isna(value):
-        return fallback
-    text = unicodedata.normalize("NFKC", str(value))
+@lru_cache(maxsize=262144)
+def _clean_str(raw: str) -> str:
+    text = unicodedata.normalize("NFKC", raw)
     text = text.replace("\u00a0", " ").replace("\u200b", "").strip()
     text = re.sub(r"\s+", " ", text)
     if text.lower() in {"", "nan", "none"}:
-        return fallback
+        return ""
     return text
+
+
+def clean_text(value: object, fallback: str = "") -> str:
+    if pd.isna(value):
+        return fallback
+    return _clean_str(str(value)) or fallback
+
+
+def year_week_mask(frame: pd.DataFrame, pairs: set) -> pd.Series:
+    """Fast replacement for a row-wise apply checking (Year, Week) membership."""
+    if frame.empty:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    return pd.Series(
+        [
+            (year, week) in pairs
+            for year, week in zip(frame["Year"].tolist(), frame["Week"].tolist())
+        ],
+        index=frame.index,
+        dtype=bool,
+    )
 
 
 def esc(value: object, fallback: str = "") -> str:
@@ -160,12 +181,45 @@ def loading_spinner(message: str):
     return decorator
 
 
+# Per-rerun memo. app.py is re-executed on every interaction, so this dict starts
+# empty each run. Helpers that are called once per game card (hundreds of times)
+# use it to avoid re-hashing the same DataFrames through st.cache_data each call.
+_RUN_MEMO: dict[tuple, tuple[tuple, object]] = {}
+
+
+def run_memo(function):
+    @wraps(function)
+    def wrapped(*args):
+        key = (function.__name__,) + tuple(
+            ("ref", id(arg)) if isinstance(arg, (pd.DataFrame, pd.Series, dict, list))
+            else ("value", arg)
+            for arg in args
+        )
+        hit = _RUN_MEMO.get(key)
+        if hit is not None:
+            return hit[1]
+        result = function(*args)
+        # Keep references to the arguments so their ids cannot be reused this run.
+        _RUN_MEMO[key] = (args, result)
+        return result
+
+    return wrapped
+
+
+def first_text(values, fallback: str = "") -> str:
+    for value in values:
+        if value is None or (not isinstance(value, str) and pd.isna(value)):
+            continue
+        text = str(value).strip()
+        if text.lower() not in ("", "nan", "none"):
+            return text
+    return fallback
+
+
 def first_value(frame: pd.DataFrame, column: str, fallback: str = "") -> str:
     if frame.empty or column not in frame.columns:
         return fallback
-    values = frame[column].dropna().astype(str).str.strip()
-    values = values.loc[~values.str.lower().isin(["", "nan", "none"])]
-    return values.iloc[0] if len(values) else fallback
+    return first_text(frame[column].tolist(), fallback)
 
 
 def match_key(value: object) -> str:
@@ -361,6 +415,38 @@ footer { visibility: hidden; }
   color: #111827 !important;
 }
 .stTabs [data-baseweb="tab-highlight"] { display: none; }
+.st-key-main-nav {
+  border-bottom: 2px solid #e2e6ef;
+  margin-bottom: 18px;
+}
+.st-key-main-nav [data-testid="stButtonGroup"] > div {
+  flex-wrap: wrap;
+  gap: 0;
+}
+.st-key-main-nav button {
+  background: #ffffff !important;
+  border: none !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  margin-bottom: -2px;
+  padding: 16px 28px !important;
+}
+.st-key-main-nav button p {
+  font-family: 'Barlow Condensed', sans-serif;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: 2.5px;
+  text-transform: uppercase;
+  color: #111827 !important;
+}
+.st-key-main-nav button[kind="segmented_controlActive"] {
+  border-bottom: 2px solid #c8102e !important;
+}
+@media (max-width: 760px) {
+  .st-key-main-nav button { padding: 10px 12px !important; }
+  .st-key-main-nav button p { font-size: 15px; letter-spacing: 1px; }
+}
 .stTabs [data-baseweb="tab-panel"] { padding-top: 18px; }
 div[data-testid="stWidgetLabel"] p {
   font-family: 'Barlow Condensed', sans-serif;
@@ -3792,11 +3878,11 @@ def masthead() -> None:
 def render_data_controls() -> None:
     with st.sidebar:
         st.subheader("Data Controls")
-        st.caption("Published data is cached for 24 hours.")
+        st.caption("Sheets and rosters refresh every 2 hours; scores update nightly.")
         if st.button(
             "Refresh All Data",
             key="refresh_all_data",
-            use_container_width=True,
+            width="stretch",
         ):
             st.cache_data.clear()
             st.rerun()
@@ -3818,12 +3904,29 @@ def shared_live_week_cache() -> dict[tuple[int, int], dict[str, object]]:
     return {}
 
 
-def apply_live_week_cache(starters: pd.DataFrame) -> pd.DataFrame:
+def apply_live_week_cache(
+    starters: pd.DataFrame,
+    published_season: Optional[int] = None,
+    published_through_week: Optional[float] = None,
+) -> pd.DataFrame:
     """Overlay shared, ephemeral Sleeper refreshes without touching the source CSV."""
     cached_weeks = shared_live_week_cache()
     legacy_session_cache = st.session_state.get(LIVE_WEEK_CACHE_KEY, {})
     if isinstance(legacy_session_cache, dict):
         cached_weeks.update(legacy_session_cache)
+    if published_season is not None and published_through_week is not None and pd.notna(published_through_week):
+        # Once the nightly job publishes a week, its final scores win over any
+        # mid-week live snapshot still sitting in the shared cache.
+        for cache_key in [
+            key for key in cached_weeks
+            if int(key[0]) == int(published_season) and int(key[1]) <= int(published_through_week)
+        ]:
+            cached_weeks.pop(cache_key, None)
+        if isinstance(legacy_session_cache, dict):
+            for cache_key in [key for key in legacy_session_cache if key not in cached_weeks]:
+                legacy_session_cache.pop(cache_key, None)
+    if not cached_weeks:
+        return starters
     merged = starters.copy()
     for (year, week), entry in cached_weeks.items():
         live_rows = entry.get("frame") if isinstance(entry, dict) else entry
@@ -5094,7 +5197,7 @@ def render_schedule_cards(
                         f"{key_prefix}_box_score_{week}_{game_index}_{game_number}_"
                         f"{match_key(team_a)}_{match_key(team_b)}"
                     ),
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     render_box_score_dialog(
                         game.to_dict(),
@@ -6638,6 +6741,30 @@ def team_record_text(
     return ", ".join(parts)
 
 
+@run_memo
+def standings_rows_through_week(
+    schedule: pd.DataFrame, scores: pd.DataFrame, schools: pd.DataFrame, week: int
+) -> dict[str, dict]:
+    schedule_part, scores_part = through_week(schedule, scores, week)
+    standings = build_standings(schedule_part, scores_part, schools)
+    return {
+        row["team"]: row
+        for row in standings.drop_duplicates("team", keep="first").to_dict("records")
+    }
+
+
+@run_memo
+def npl_standings_rows_through_week(
+    schedule: pd.DataFrame, scores: pd.DataFrame, schools: pd.DataFrame, week: int
+) -> dict[str, dict]:
+    schedule_part, scores_part = through_week(schedule, scores, week)
+    standings = build_npl_standings(schedule_part, scores_part, schools)
+    return {
+        row["team"]: row
+        for row in standings.drop_duplicates("team", keep="first").to_dict("records")
+    }
+
+
 def team_record_through_week(
     schedule: pd.DataFrame,
     scores: pd.DataFrame,
@@ -6645,13 +6772,10 @@ def team_record_through_week(
     team_name: str,
     week: int,
 ) -> str:
-    schedule_part, scores_part = through_week(schedule, scores, week)
-    standings = build_standings(schedule_part, scores_part, schools)
-    team = standings.loc[standings["team"].eq(team_name)]
-    if team.empty:
+    row = standings_rows_through_week(schedule, scores, schools, week).get(team_name)
+    if row is None:
         return ""
 
-    row = team.iloc[0]
     overall = record_text(
         int(row["league_wins"]),
         int(row["league_losses"]),
@@ -6673,13 +6797,10 @@ def npl_record_through_week(
     week: int,
 ) -> str:
     """Return only the NPL record entering the selected week."""
-    schedule_part, scores_part = through_week(schedule, scores, week)
-    standings = build_npl_standings(schedule_part, scores_part, schools)
-    team = standings.loc[standings["team"].eq(team_name)]
-    if team.empty:
+    row = npl_standings_rows_through_week(schedule, scores, schools, week).get(team_name)
+    if row is None:
         return "0-0"
 
-    row = team.iloc[0]
     return record_text(int(row["wins"]), int(row["losses"]), int(row["ties"]))
 
 
@@ -7316,9 +7437,11 @@ def team_starter_history(starters: pd.DataFrame, ledger: pd.DataFrame, team: str
     if starters.empty:
         return
     resolver = official_team_resolver(pd.DataFrame({"School": [team]}))
-    team_rows = starters.copy()
-    team_rows["_official_team"] = team_rows["Team"].map(lambda value: official_team_name(value, resolver))
-    team_rows = team_rows.loc[team_rows["_official_team"].eq(team)].copy()
+    # Resolve each distinct team name once instead of once per starter row.
+    official_names = {
+        value: official_team_name(value, resolver) for value in starters["Team"].unique()
+    }
+    team_rows = starters.loc[starters["Team"].map(official_names).eq(team)].copy()
     team_rows["Year"] = pd.to_numeric(team_rows["Year"], errors="coerce")
     team_rows["Week"] = pd.to_numeric(team_rows["Week"], errors="coerce")
     team_rows["Points"] = pd.to_numeric(team_rows["Points"], errors="coerce")
@@ -7328,7 +7451,7 @@ def team_starter_history(starters: pd.DataFrame, ledger: pd.DataFrame, team: str
         .itertuples(index=False, name=None)
     )
     occurred = team_rows.loc[
-        team_rows.apply(lambda row: (row["Year"], row["Week"]) in completed_pairs, axis=1)
+        year_week_mask(team_rows, completed_pairs)
     ].drop_duplicates(["Year", "Week", "Player"], keep="last")
     started = occurred.loc[
         occurred["RosterSpot"].astype(str).eq("Starter")
@@ -7452,11 +7575,8 @@ def all_time_player_options(
         (drafts, "Player"),
     ]:
         if not frame.empty and column in frame.columns:
-            names.update(
-                clean_text(value)
-                for value in frame[column].dropna()
-                if clean_text(value)
-            )
+            cleaned = (clean_text(value) for value in frame[column].dropna().unique())
+            names.update(name for name in cleaned if name)
     return sorted(names, key=str.casefold)
 
 
@@ -7635,7 +7755,7 @@ def render_player_dashboard(
         .itertuples(index=False, name=None)
     )
     history = history.loc[
-        history.apply(lambda row: (row["Year"], row["Week"]) in completed_pairs, axis=1)
+        year_week_mask(history, completed_pairs)
     ].copy()
     weekly_points = (
         history.dropna(subset=["Year", "Week", "Points"])
@@ -7825,11 +7945,11 @@ def render_player_dashboard(
                 )
             )
             st.html('<div class="player-chart-shell" style="--accent:#c8102e;">')
-            st.altair_chart(points_chart, use_container_width=True)
+            st.altair_chart(points_chart, width="stretch")
             st.html("</div>")
 
             rank_source = all_weekly.loc[
-                all_weekly.apply(lambda row: (row["Year"], row["Week"]) in completed_pairs, axis=1)
+                year_week_mask(all_weekly, completed_pairs)
                 & all_weekly["Position"].astype(str).eq(position)
                 & all_weekly["Points"].notna()
             ].sort_values(["Year", "Week", "Player"]).drop_duplicates(
@@ -7947,7 +8067,7 @@ def render_player_dashboard(
                 )
                 st.html('<div class="history-section-title"><span>Weekly Position Rank</span><div></div></div>')
                 st.html('<div class="player-chart-shell" style="--accent:#f2cf68;">')
-                st.altair_chart(rank_chart, use_container_width=True)
+                st.altair_chart(rank_chart, width="stretch")
                 st.html("</div>")
 
     st.html('<div class="history-section-title"><span>League History</span><div></div></div>')
@@ -7966,7 +8086,7 @@ def render_player_dashboard(
     ] + ["<th>Start %</th>", "<th>Position Rank</th>", "<th>Overall Rank</th>", "<th>Points</th>"]
     rows = []
     weekly_rank_source = all_weekly.loc[
-        all_weekly.apply(lambda row: (row["Year"], row["Week"]) in completed_pairs, axis=1)
+        year_week_mask(all_weekly, completed_pairs)
         & all_weekly["Points"].notna()
     ].sort_values(["Year", "Week", "Player"]).drop_duplicates(
         ["Year", "Week", "Player"], keep="last"
@@ -8509,6 +8629,7 @@ def rank_map(rankings: pd.DataFrame, poll_type: str, week: int) -> dict[str, int
     }
 
 
+@run_memo
 def ap_top25_for_week(rankings: Optional[pd.DataFrame], week: int) -> dict[str, int]:
     if rankings is None or rankings.empty:
         return {}
@@ -8529,6 +8650,7 @@ def ap_top25_for_week(rankings: Optional[pd.DataFrame], week: int) -> dict[str, 
     }
 
 
+@run_memo
 def latest_ap_top25(rankings: Optional[pd.DataFrame]) -> dict[str, int]:
     if rankings is None or rankings.empty:
         return {}
@@ -8546,6 +8668,7 @@ def latest_ap_top25(rankings: Optional[pd.DataFrame]) -> dict[str, int]:
     return ap_top25_for_week(rankings, int(weeks.max()))
 
 
+@run_memo
 def schedule_ap_top25(rankings: Optional[pd.DataFrame], game_week: int) -> dict[str, int]:
     previous_week = max(int(game_week) - 1, 0)
     previous_ranks = ap_top25_for_week(rankings, previous_week)
@@ -9533,19 +9656,28 @@ def render_league_roster_matrix(
         per_team = len(pos_rosters) / team_count if team_count else 0
 
         rows = []
-        for player_id, player_rows in pos_rosters.groupby("player_id"):
-            player_name = first_value(player_rows, "player_name", str(player_id))
+        player_records: dict[object, list[dict]] = {}
+        for record in pos_rosters[
+            ["player_id", "player_name", "league_name", "team_logo", "team_name"]
+        ].to_dict("records"):
+            if pd.isna(record["player_id"]):
+                continue
+            player_records.setdefault(record["player_id"], []).append(record)
+        for player_id in sorted(player_records):
+            records = player_records[player_id]
+            player_name = first_text((r["player_name"] for r in records), str(player_id))
+            leagues = [r["league_name"] for r in records]
             row = {
                 "player_id": player_id,
                 "player_name": player_name,
-                "taken_count": player_rows["league_name"].nunique(),
+                "taken_count": len({league for league in leagues if not pd.isna(league)}),
                 "FLX": player_value(player_name, "value_1qb"),
                 "SFLX": player_value(player_name, "value_2qb"),
             }
             for display_conference, source_conference in conference_sources.items():
-                match = player_rows.loc[player_rows["league_name"].eq(source_conference)]
-                row[display_conference] = first_value(match, "team_logo", "")
-                row[f"{display_conference}_team"] = first_value(match, "team_name", "")
+                match = [r for r in records if r["league_name"] == source_conference]
+                row[display_conference] = first_text((r["team_logo"] for r in match), "")
+                row[f"{display_conference}_team"] = first_text((r["team_name"] for r in match), "")
             rows.append(row)
 
         matrix = pd.DataFrame(rows)
@@ -10036,7 +10168,11 @@ if pd.notna(latest_published_week):
         ~current_season_rows
         | pd.to_numeric(static_starters_all["Week"], errors="coerce").le(latest_published_week)
     ].copy()
-live_starters_all = apply_live_week_cache(static_starters_all)
+live_starters_all = apply_live_week_cache(
+    static_starters_all,
+    published_season=current_roster_season(),
+    published_through_week=latest_published_week,
+)
 PLAYER_PICTURE_LOOKUP = {
     player_picture_key(row["Player"]): clean_text(row["Picture"])
     for _, row in player_pictures.iterrows()
@@ -10076,11 +10212,30 @@ with st.spinner(f"Preparing the {selected_season} season...", show_time=True):
 
 render_live_week_refresh(selected_season, schools)
 
-league_tab, npl_tab, conference_tab, team_tab, scores_tab, rankings_tab, players_tab, rules_tab = st.tabs(
-    ["🏆 NCAA", "🏆 NPL", "🏟️ Conference", "🎓 Team", "📊 Scores", "⭐ Rankings", "🏈 Players", "📘 Rules"]
-)
+MAIN_SECTIONS = ["🏆 NCAA", "🏆 NPL", "🏟️ Conference", "🎓 Team", "📊 Scores", "⭐ Rankings", "🏈 Players", "📘 Rules"]
 
-with league_tab:
+
+def _keep_main_section() -> None:
+    # Clicking the active section deselects a segmented control; keep the last one.
+    if st.session_state.get("main_section") is None:
+        st.session_state["main_section"] = st.session_state.get("_main_section_last", MAIN_SECTIONS[0])
+    st.session_state["_main_section_last"] = st.session_state["main_section"]
+
+
+# Only the selected section is rendered. st.tabs would build all eight sections
+# on every interaction, which made each click take tens of seconds.
+with st.container(key="main-nav"):
+    main_section = st.segmented_control(
+        "Section",
+        MAIN_SECTIONS,
+        default=MAIN_SECTIONS[0],
+        key="main_section",
+        on_change=_keep_main_section,
+        label_visibility="collapsed",
+        width="stretch",
+    ) or MAIN_SECTIONS[0]
+
+if main_section == MAIN_SECTIONS[0]:
     (
         league_schedule_tab,
         league_standings_tab,
@@ -10142,7 +10297,7 @@ with league_tab:
         #     data=player_download.to_csv(index=False).encode("utf-8"),
         #     file_name=f"ncaa_nfl_crossover_unique_players_{selected_season}.csv",
         #     mime="text/csv",
-        #     use_container_width=True,
+        #     width="stretch",
         # )
         render_league_roster_matrix(
             roster_snapshot,
@@ -10159,7 +10314,7 @@ with league_tab:
     with league_history_tab:
         render_league_history(history_ledger, schools, bowls)
 
-with npl_tab:
+if main_section == MAIN_SECTIONS[1]:
     npl_schedule_tab, npl_standings_tab, npl_league_schedule_tab, npl_projection_tab = st.tabs(
         ["📅 Schedule", "📊 Standings", "🗓️ League Schedule", "🔮 2027 Projection"]
     )
@@ -10182,7 +10337,7 @@ with npl_tab:
     with npl_projection_tab:
         render_npl_projection(npl_schedule, scores, schools)
 
-with conference_tab:
+if main_section == MAIN_SECTIONS[2]:
     conference_options = [name for name in LEAGUES.keys() if name in set(conferences["Conference"].astype(str))]
     if not conference_options:
         conference_options = list(LEAGUES.keys())
@@ -10299,7 +10454,7 @@ with conference_tab:
             selected_conference,
         )
 
-with team_tab:
+if main_section == MAIN_SECTIONS[3]:
     team_options = (
         roster_snapshot["team_name"]
         .dropna()
@@ -10378,7 +10533,7 @@ with team_tab:
     with team_history_tab:
         render_team_history(history_ledger, full_history_schedule, schools, full_starters, selected_team)
 
-with scores_tab:
+if main_section == MAIN_SECTIONS[4]:
     scored_weeks = pd.to_numeric(scores.get("Week", pd.Series(dtype=float)), errors="coerce")
     latest_scored_week = int(scored_weeks.dropna().max()) if not scored_weeks.dropna().empty else 1
     score_week_options = list(range(1, 18))
@@ -10413,7 +10568,7 @@ with scores_tab:
     render_scores_board(score_table, schools, selected_score_week, score_search, score_order)
     render_scores_charts(score_table, schools)
 
-with rankings_tab:
+if main_section == MAIN_SECTIONS[5]:
     render_rankings(
         rankings,
         schedule,
@@ -10425,7 +10580,7 @@ with rankings_tab:
         selected_season,
     )
 
-with players_tab:
+if main_section == MAIN_SECTIONS[6]:
     player_options = all_time_player_options(all_rosters, full_starters, full_drafts)
     if not player_options:
         st.warning("No player history is currently available.")
@@ -10444,5 +10599,5 @@ with players_tab:
             schools,
         )
 
-with rules_tab:
+if main_section == MAIN_SECTIONS[7]:
     render_rules()
