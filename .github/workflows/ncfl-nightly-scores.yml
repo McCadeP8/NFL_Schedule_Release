@@ -4,10 +4,10 @@ name: NCFL nightly scores
 # commits the result so the Streamlit app picks it up on its next redeploy.
 on:
   schedule:
-    # 10:00 UTC = 3-4 AM Mountain, after Monday Night Football has finalized.
-    - cron: "0 10 * * *"
-    # Second pass mid-afternoon to catch Sleeper stat corrections.
-    - cron: "0 21 * * *"
+    # Every 3 hours. GitHub often starts scheduled runs hours late (6-9h seen),
+    # so frequent slots get a finished week published soon after Tuesday begins
+    # in Mountain time. Runs with nothing new exit without committing.
+    - cron: "17 */3 * * *"
   workflow_dispatch:
 
 permissions:

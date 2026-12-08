@@ -65,6 +65,8 @@ SCHOOL_ALIASES = {
     "UL Monrue": "Louisiana Monroe",
     "UL Monrue Monroe": "Louisiana Monroe",
     "ULM": "Louisiana Monroe",
+    "Lousiana Tech": "Louisiana Tech",
+    "La Tech": "Louisiana Tech",
     "Tarleton State": "Tarleton St.",
     "Tarleton St": "Tarleton St.",
 }
