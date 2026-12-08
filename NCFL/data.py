@@ -686,6 +686,38 @@ def get_data() -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, 
     return schools, conferences, schedule, scores, rankings, drafts, starters, bowls, player_pictures, npl_schedule
 
 
+# The nightly GitHub Action commits scores to main. Reading that copy directly
+# means the hosted app shows new weeks without waiting for a redeploy.
+PUBLISHED_STARTERS_URL = (
+    "https://raw.githubusercontent.com/McCadeP8/NFL_Schedule_Release/main/NCFL/weekly_starters.csv"
+)
+STARTER_REQUIRED_COLUMNS = ["Team", "Position", "Player", "RosterSpot", "Week", "Year", "Conference", "Points", "TeamPoints"]
+
+
+def _prepare_starters(starters: pd.DataFrame) -> pd.DataFrame:
+    starters = _ensure_columns(_normalize_sheet(starters), STARTER_REQUIRED_COLUMNS)
+    for column in ("Year", "Week", "Points", "TeamPoints"):
+        starters[column] = pd.to_numeric(starters[column], errors="coerce")
+    starters["Conference"] = starters["Conference"].map(_normalize_conference)
+    return _normalize_school_names(starters)
+
+
+def load_published_starters() -> Tuple[pd.DataFrame, str]:
+    """Return (starters, source). Prefers GitHub main; falls back to the local file."""
+    try:
+        response = _HTTP.get(PUBLISHED_STARTERS_URL, timeout=30)
+        response.raise_for_status()
+        remote = pd.read_csv(StringIO(response.text), low_memory=False)
+        if _has_columns(remote, ["Team", "Week", "Year", "TeamPoints"]) and len(remote):
+            return _prepare_starters(remote), "github"
+    except (requests.RequestException, ValueError, EmptyDataError):
+        pass
+    starters_path = Path(__file__).with_name("weekly_starters.csv")
+    if not starters_path.exists():
+        return _empty_starters(), "none"
+    return _prepare_starters(pd.read_csv(starters_path, low_memory=False)), "local"
+
+
 def enrich_rosters(rosters: pd.DataFrame, schools: pd.DataFrame) -> pd.DataFrame:
     schools = schools.copy()
     schools["TeamID"] = pd.to_numeric(schools["TeamID"], errors="coerce")

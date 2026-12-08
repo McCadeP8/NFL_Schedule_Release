@@ -19,6 +19,7 @@ from data import LEAGUES, POSITIONS, load_all_rosters as fetch_all_rosters
 from data import get_future_draft_picks as fetch_future_draft_picks
 from data import get_weekly_projections as fetch_weekly_projections
 from data import load_branding_data as fetch_branding_data
+from data import load_published_starters as fetch_published_starters
 from play import get_weekly_starters as fetch_weekly_starters
 
 
@@ -68,6 +69,9 @@ SCHEDULE_STATUS_COLORS = {
 # Published scores invalidate immediately (the cache key includes the CSV's
 # modified time); this TTL only governs Google Sheets and Sleeper roster data.
 CACHE_TTL_SECONDS = 60 * 60 * 2
+# Published scores are re-read from GitHub main this often, so a nightly publish
+# reaches the hosted app without a redeploy.
+PUBLISHED_SCORES_REFRESH_SECONDS = 60 * 10
 LIVE_WEEK_CACHE_KEY = "live_weekly_starters"
 DATA_CACHE_VERSION = "week-two-published-scores-v1"
 STANDINGS_CACHE_VERSION = "npl-resilient-team-lookup-v1"
@@ -2109,6 +2113,9 @@ div[data-testid="stButton"] button {
   min-width: 1180px;
   table-layout: fixed;
 }
+.standings-table.with-draft {
+  min-width: 1440px;
+}
 .standings-table col.standings-team-column {
   width: 380px;
 }
@@ -3878,7 +3885,9 @@ def masthead() -> None:
 def render_data_controls() -> None:
     with st.sidebar:
         st.subheader("Data Controls")
-        st.caption("Sheets and rosters refresh every 2 hours; scores update nightly.")
+        st.caption(
+            "Scores are re-checked every 10 minutes; sheets and rosters every 2 hours."
+        )
         if st.button(
             "Refresh All Data",
             key="refresh_all_data",
@@ -4060,6 +4069,12 @@ def under_construction(label: str) -> None:
 </div>
 """
     )
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def load_published_starters(refresh_bucket: int) -> tuple[pd.DataFrame, str]:
+    del refresh_bucket  # Only part of the cache key: forces a re-read every 10 minutes.
+    return fetch_published_starters()
 
 
 @st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner="Loading team branding...")
@@ -6049,6 +6064,7 @@ def render_standings_section(
     sort_prefix: str = "league",
     show_championship_cut: bool = False,
     show_conference_title: bool = True,
+    draft_info: Optional[dict[str, tuple[Optional[float], Optional[int]]]] = None,
 ) -> None:
     section = standings.loc[standings["conference"].eq(conference)].copy()
     if section.empty:
@@ -6076,6 +6092,30 @@ def render_standings_section(
     )
     conf_logo = conference_logo(conferences, conference)
     conf_logo_html = img_tag(conf_logo, conference)
+    max_pf_ranks: dict[str, int] = {}
+    if draft_info:
+        max_pf_values = pd.Series(
+            {team: values[0] for team, values in draft_info.items() if values[0] is not None},
+            dtype=float,
+        )
+        max_pf_ranks = max_pf_values.rank(ascending=False, method="min").astype(int).to_dict()
+
+    def draft_cells(team: str) -> str:
+        if not draft_info:
+            return ""
+        max_pf_value, pick = draft_info.get(team, (None, None))
+        max_pf_cell = (
+            metric_html(float(max_pf_value), max_pf_ranks.get(team))
+            if max_pf_value is not None
+            else '<div class="metric-main">—</div>'
+        )
+        pick_note = {11: "Title Loser", 12: "Champion"}.get(pick, "By Max PF") if pick else "TBD"
+        pick_cell = (
+            f'<div class="metric-main">#{pick}</div><div class="metric-rank">{pick_note}</div>'
+            if pick
+            else f'<div class="metric-main">—</div><div class="metric-rank">{pick_note}</div>'
+        )
+        return f"<td>{max_pf_cell}</td><td>{pick_cell}</td>"
 
     rows = []
     for index, row in section.iterrows():
@@ -6102,10 +6142,12 @@ def render_standings_section(
   <td>{record_html(int(row["conf_wins"]), int(row["conf_losses"]), int(row["conf_ties"]), float(row["conf_win_pct"]))}</td>
   <td>{metric_html(float(row["conf_pf"]), row["conf_pf_rank"])}</td>
   <td>{metric_html(float(row["conf_pa"]), row["conf_pa_rank"])}</td>
+  {draft_cells(clean_text(row["team"]))}
 </tr>
 """
         )
 
+    draft_headers = "<th>Max PF</th><th>Draft Order</th>" if draft_info else ""
     st.html(
         f"""
 <div class="standings-wrap">
@@ -6115,10 +6157,10 @@ def render_standings_section(
     <div></div>
   </div>''' if show_conference_title else ''}
   <div class="standings-scroll">
-    <table class="standings-table">
+    <table class="standings-table{' with-draft' if draft_info else ''}">
       <colgroup>
         <col class="standings-team-column">
-        <col span="6">
+        <col span="{8 if draft_info else 6}">
       </colgroup>
       <thead>
         <tr>
@@ -6129,6 +6171,7 @@ def render_standings_section(
           <th>Conf Record</th>
           <th>Conf Points For</th>
           <th>Conf Points Against</th>
+          {draft_headers}
         </tr>
       </thead>
       <tbody>{''.join(rows)}</tbody>
@@ -6665,6 +6708,96 @@ def render_league_standings(
         )
 
 
+# Starting lineup: QB, RB, RB, WR, WR, TE, FLEX (RB/WR/TE), then SUPER_FLEX
+# (QB/RB/WR/TE) in superflex conferences or a second FLEX elsewhere.
+MAX_PF_DEDICATED_SLOTS = (("QB", 1), ("RB", 2), ("WR", 2), ("TE", 1))
+# Sleeper lists Travis Hunter as a DB, but he is WR-eligible in these leagues.
+MAX_PF_POSITION_ALIASES = {"DB": "WR"}
+
+
+def optimal_lineup_points(points_by_position: dict[str, list[float]], superflex: bool) -> float:
+    """Best possible starting lineup. Filling dedicated slots, then FLEX, then
+    SUPER_FLEX greedily is optimal because each later slot accepts a superset."""
+    total = 0.0
+    leftovers: list[tuple[float, str]] = []
+    for position, count in MAX_PF_DEDICATED_SLOTS:
+        pool = sorted(points_by_position.get(position, []), reverse=True)
+        total += sum(pool[:count])
+        leftovers.extend((points, position) for points in pool[count:])
+    leftovers.sort(reverse=True)
+    flex_slots = 1 if superflex else 2
+    flex_picks = [entry for entry in leftovers if entry[1] != "QB"][:flex_slots]
+    total += sum(points for points, _ in flex_picks)
+    if superflex:
+        for pick in flex_picks:
+            leftovers.remove(pick)
+        if leftovers:
+            total += leftovers[0][0]
+    return total
+
+
+@st.cache_data(show_spinner="Calculating Max PF...", max_entries=8)
+def max_pf_by_team(starters: pd.DataFrame) -> dict[str, float]:
+    """Season Max PF per team (match_key): the perfect lineup from every rostered
+    player (starters, bench, IR and taxi) in each scored week. Matches Sleeper's
+    own potential points for all 144 teams in 2026."""
+    required = {"Team", "Conference", "Week", "Position", "Points", "TeamPoints"}
+    if starters.empty or not required.issubset(starters.columns):
+        return {}
+    frame = starters[list(required)].copy()
+    frame["Week"] = pd.to_numeric(frame["Week"], errors="coerce")
+    frame["TeamPoints"] = pd.to_numeric(frame["TeamPoints"], errors="coerce")
+    frame = frame.loc[frame["Week"].between(1, 17) & frame["TeamPoints"].gt(0)]
+    frame["Points"] = pd.to_numeric(frame["Points"], errors="coerce").fillna(0.0)
+    frame["Position"] = frame["Position"].replace(MAX_PF_POSITION_ALIASES)
+    totals: dict[str, float] = {}
+    for (team, conference, _), group in frame.groupby(["Team", "Conference", "Week"], sort=False):
+        pools: dict[str, list[float]] = {}
+        for position, points in zip(group["Position"].tolist(), group["Points"].tolist()):
+            pools.setdefault(position, []).append(float(points))
+        key = match_key(team)
+        totals[key] = totals.get(key, 0.0) + optimal_lineup_points(
+            pools, clean_text(conference) in SUPERFLEX_CONFERENCES
+        )
+    return totals
+
+
+def conference_draft_order(
+    teams: list[str],
+    max_pf: dict[str, float],
+    schedule: pd.DataFrame,
+    scores: pd.DataFrame,
+) -> dict[str, int]:
+    """Picks 1-10 go to non-finalists by Max PF (lowest picks first); the
+    conference championship loser picks 11th and the winner 12th."""
+    if not teams or not max_pf or schedule.empty or "Notes" not in schedule.columns:
+        return {}
+    team_set = set(teams)
+    title_games = schedule.loc[
+        conference_championship_mask(schedule)
+        & schedule["TeamA"].map(clean_text).isin(team_set)
+        & schedule["TeamB"].map(clean_text).isin(team_set)
+    ]
+    if title_games.empty:
+        return {}
+    game = title_games.iloc[-1]
+    team_a, team_b = clean_text(game["TeamA"]), clean_text(game["TeamB"])
+    others = sorted(
+        (team for team in teams if team not in {team_a, team_b}),
+        key=lambda team: (max_pf.get(match_key(team), 0.0), team),
+    )
+    order = {team: pick for pick, team in enumerate(others, start=1)}
+    week = int(game["Week"]) if pd.notna(game.get("Week")) else 0
+    scores_by_team_week = score_lookup(scores)
+    score_a = scores_by_team_week.get((match_key(team_a), week))
+    score_b = scores_by_team_week.get((match_key(team_b), week))
+    if is_completed_score(score_a, score_b) and score_a != score_b:
+        winner, loser = (team_a, team_b) if score_a > score_b else (team_b, team_a)
+        order[loser] = len(others) + 1
+        order[winner] = len(others) + 2
+    return order
+
+
 @loading_spinner("Loading conference standings...")
 def render_conference_standings(
     schedule: pd.DataFrame,
@@ -6673,8 +6806,22 @@ def render_conference_standings(
     conferences: pd.DataFrame,
     rankings: Optional[pd.DataFrame],
     conference: str,
+    starters: Optional[pd.DataFrame] = None,
 ) -> None:
     standings = build_standings(schedule, scores, schools)
+    max_pf = max_pf_by_team(starters) if starters is not None else {}
+    conference_teams = (
+        standings.loc[standings["conference"].eq(conference), "team"].map(clean_text).tolist()
+    )
+    draft_order = conference_draft_order(conference_teams, max_pf, schedule, scores)
+    draft_info = (
+        {
+            team: (max_pf.get(match_key(team)), draft_order.get(team))
+            for team in conference_teams
+        }
+        if max_pf
+        else None
+    )
     ap_ranks = latest_ap_top25(rankings)
     for prefix in ("league", "conf"):
         active = standings[f"{prefix}_games"] > 0
@@ -6693,6 +6840,7 @@ def render_conference_standings(
         sort_prefix="conf",
         show_championship_cut=True,
         show_conference_title=False,
+        draft_info=draft_info,
     )
 
 
@@ -10155,6 +10303,10 @@ else:
         f"Expected 7, 8, 9, or 10 branding datasets, received {len(branding_data)}. "
         "Confirm the published app.py and data.py are from the same version."
     )
+with st.spinner("Loading published scores...", show_time=True):
+    starters, PUBLISHED_SCORES_SOURCE = load_published_starters(
+        int(datetime.now().timestamp() // PUBLISHED_SCORES_REFRESH_SECONDS)
+    )
 static_starters_all = starters.copy()
 current_season_rows = pd.to_numeric(static_starters_all["Year"], errors="coerce").eq(current_roster_season())
 scored_current_rows = current_season_rows & pd.to_numeric(
@@ -10210,6 +10362,7 @@ with st.spinner(f"Preparing the {selected_season} season...", show_time=True):
     )
     history_ledger = build_history_ledger(full_history_schedule, full_scores, schools, full_rankings)
 
+render_data_controls()
 render_live_week_refresh(selected_season, schools)
 
 MAIN_SECTIONS = ["🏆 NCAA", "🏆 NPL", "🏟️ Conference", "🎓 Team", "📊 Scores", "⭐ Rankings", "🏈 Players", "📘 Rules"]
@@ -10380,6 +10533,7 @@ if main_section == MAIN_SECTIONS[2]:
             conferences,
             rankings,
             selected_conference,
+            starters=static_starters,
         )
     with conf_schedule_tab:
         conference_schedule = filter_conference_schedule(
